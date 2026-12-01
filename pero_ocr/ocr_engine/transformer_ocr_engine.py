@@ -92,11 +92,12 @@ class TransformerEngineLineOCR(BaseEngineLineOCR):
 
         partial_transcriptions = self.initial_transcriptions(lines.shape[0])
         alive_mask = torch.full((lines.shape[0],), 1, dtype=torch.long, device=self.device)
+        decoder = ExportedDecoder(self.net, encoded_lines)
 
         logits = []
 
         for counter in range(self.max_decoded_seq_length):
-            step_logits = self.net.decode_step(encoded_lines, partial_transcriptions)
+            step_logits = decoder.step(partial_transcriptions)
             logits.append(step_logits)
 
             sampled_characters = torch.argmax(step_logits, dim=-1)
@@ -166,6 +167,7 @@ class TransformerEngineLineOCR(BaseEngineLineOCR):
 
         partial_transcriptions = self.initial_transcriptions(self.beam_size)
         alive_mask = torch.full((self.beam_size,), 1, dtype=torch.long, device=self.device)
+        decoder = ExportedDecoder(self.net, encoded_lines)
 
         beam_logprobs = torch.zeros((self.beam_size, 1), device=self.device)
         beam_logprobs[1:] = -float("inf")
@@ -173,7 +175,7 @@ class TransformerEngineLineOCR(BaseEngineLineOCR):
         line_logits = []
 
         for counter in range(self.max_decoded_seq_length):
-            step_logits = self.net.decode_step(encoded_lines, partial_transcriptions)
+            step_logits = decoder.step(partial_transcriptions)
             line_logits.append(step_logits[0])
 
             logits = beam_logprobs + torch.nn.functional.log_softmax(step_logits, dim=-1)
@@ -196,6 +198,7 @@ class TransformerEngineLineOCR(BaseEngineLineOCR):
                 break
 
             partial_transcriptions = partial_transcriptions.index_select(0, beam_idxs)
+            decoder.select(beam_idxs)
             partial_transcriptions = torch.cat([partial_transcriptions, logit_idxs.unsqueeze(1)], dim=1)
 
         labels = self.postprocess_decoded(partial_transcriptions[:, self.first_decoded_index:], self.ignore_ind,
@@ -266,4 +269,54 @@ class TransformerEngineLineOCR(BaseEngineLineOCR):
         for line_labels in labels:
             outputs.append(self.token_separator.join([self.characters[c] for c in line_labels]))
         return outputs
+
+
+class ExportedDecoder:
+    """Decoding steps of an exported transformer for one batch of encoded lines.
+
+    Models exported with init_cache and decode_step_cached keep the attention keys and values of
+    the tokens decoded so far, so each step runs only the new tokens through the decoder. Other
+    exported models run decode_step over the whole transcription in every step.
+    """
+
+    def __init__(self, net, encoded_lines):
+        self.net = net
+        self.encoded_lines = encoded_lines
+        self.cached = hasattr(net, 'decode_step_cached')
+        self.length = 0
+        self.keys = self.values = None
+        if self.cached:
+            self.memory_keys, self.memory_values = net.init_cache(encoded_lines)
+
+    def step(self, transcriptions):
+        """Logits of the token that follows each transcription in transcriptions [batch, length]."""
+        if not self.cached:
+            return self.net.decode_step(self.encoded_lines, transcriptions)
+
+        positions = torch.arange(transcriptions.shape[1], device=transcriptions.device)
+        for position in range(self.length, transcriptions.shape[1]):
+            self.reserve(position + 1)
+            logits = self.net.decode_step_cached(self.memory_keys, self.memory_values,
+                                                 self.keys[:, :position + 1], self.values[:, :position + 1],
+                                                 transcriptions[:, position], positions[position:position + 1])
+            self.length = position + 1
+        return logits
+
+    def select(self, indices):
+        """Reorder the lines of the batch (beams), as index_select of the transcriptions does."""
+        if self.cached:
+            self.keys[:, :self.length] = self.keys[:, :self.length].index_select(2, indices)
+            self.values[:, :self.length] = self.values[:, :self.length].index_select(2, indices)
+
+    def reserve(self, length):
+        """The step writes into the caches in place; they grow by doubling, not by a copy per token."""
+        if self.keys is not None and self.keys.shape[1] >= length:
+            return
+        shape = list(self.memory_keys.shape)
+        shape[1] = 2 * length
+        keys, values = self.memory_keys.new_empty(shape), self.memory_values.new_empty(shape)
+        if self.keys is not None:
+            keys[:, :self.length] = self.keys[:, :self.length]
+            values[:, :self.length] = self.values[:, :self.length]
+        self.keys, self.values = keys, values
 
